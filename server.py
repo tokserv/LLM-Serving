@@ -1,19 +1,13 @@
-"""LLM inference server from scratch (Hands-On LLM Serving, Ch.3), in 4 stages.
+"""LLM inference server from scratch, in 5 stages.
 
-  --stage 1  sequential: one request at a time, full answer at the end
-  --stage 2  static batching: requests grouped into a batch, answers at the end
-  --stage 3  static batching + streaming: tokens sent as they are made, new
-             requests still wait for the whole batch to finish
-  --stage 4  continuous batching + streaming: requests join/leave every token step
+  --stage 1  one request at a time
+  --stage 2  static batching
+  --stage 3  static batching + streaming
+  --stage 4  continuous batching + streaming
+  --stage 5  stage 4 + paged KV cache (paged.py)
 
-All stages share one engine; only the scheduling policy changes, so the
-numbers compare the scheduling idea, not different kernels.
-OpenAI-style /v1/completions so the same loadtest also hits vLLM.
-
-Components follow the book: API server (FastAPI), WorkloadManager (queue and
-admission), LLMEngine (generation loop), ModelManager (loads the model once).
-shortcut: the engine runs in a thread, not its own process; upgrade for
-multi-GPU executors.
+Serves an OpenAI-style /v1/completions endpoint.
+shortcut: the engine runs in a thread, not its own process; upgrade for multi-GPU.
 """
 import argparse, asyncio, json, threading, time, uuid
 from dataclasses import dataclass, field
@@ -28,7 +22,7 @@ MODEL = "Qwen/Qwen3-1.7B"
 
 
 class ModelManager:
-    """Loads the model once and keeps it on the GPU."""
+    """Loads the model onto the GPU once."""
     def __init__(self, name):
         self.tok = AutoTokenizer.from_pretrained(name)
         self.model = AutoModelForCausalLM.from_pretrained(
@@ -37,7 +31,7 @@ class ModelManager:
 
 @dataclass
 class Sequence:
-    """One request: its prompt, the tokens generated so far, and where to send text."""
+    """One request and its generated tokens."""
     prompt_ids: list
     max_tokens: int
     ignore_eos: bool
@@ -48,12 +42,12 @@ class Sequence:
     sent_text: str = ""
 
     def emit(self, item):
-        """Send text (None ends the answer) to the request's event loop."""
+        """Send text to the client; None ends the answer."""
         self.loop.call_soon_threadsafe(self.out.put_nowait, item)
 
 
 class WorkloadManager:
-    """Request queue and admission policy: the only thing the stages change."""
+    """Request queue and admission policy."""
     def __init__(self, max_batch, admit_every_step, batch_wait_s):
         self.q, self.cv = [], threading.Condition()
         self.max_batch, self.every_step, self.batch_wait_s = max_batch, admit_every_step, batch_wait_s
@@ -64,10 +58,10 @@ class WorkloadManager:
             self.cv.notify()
 
     def admit(self, running):
-        """Return new sequences allowed to join the running batch."""
+        """Return the requests that may join the batch now."""
         with self.cv:
             if running and not self.every_step:
-                return []  # static batching: wait until the batch is done
+                return []  # static batching
             if not running:
                 while not self.q:
                     self.cv.wait()
@@ -77,16 +71,22 @@ class WorkloadManager:
             new, self.q = self.q[:n], self.q[n:]
             return new
 
+    def requeue_front(self, seqs):
+        """Put requests back at the front of the queue."""
+        with self.cv:
+            self.q[:0] = seqs
+
 
 class LLMEngine:
-    """Generation loop over a batch that grows and shrinks, sharing one left-padded KV cache."""
+    """Generation loop over one left-padded KV cache."""
     def __init__(self, mm, wm, stream):
         self.tok, self.model, self.wm, self.stream = mm.tok, mm.model, wm, stream
         self.eos = self.tok.eos_token_id
+        self.stats = {"steps": 0, "alloc_tok_sum": 0, "used_tok_sum": 0, "peak_running": 0, "joins": 0}
 
     @torch.inference_mode()
     def prefill(self, seqs):
-        """Run new prompts in one pass; return their KV cache, mask and first token."""
+        """Run new prompts; return KV cache, mask and first token."""
         L = max(len(s.prompt_ids) for s in seqs)
         ids = torch.full((len(seqs), L), self.tok.pad_token_id or 0, dtype=torch.long)
         mask = torch.zeros((len(seqs), L), dtype=torch.long)
@@ -102,7 +102,7 @@ class LLMEngine:
 
     @staticmethod
     def merge_batches(kv_a, m_a, kv_b, m_b):
-        """Stack two batches' KV caches and masks, left-padding the shorter one."""
+        """Stack two batches, left-padding the shorter one."""
         T = max(m_a.shape[1], m_b.shape[1])
         def left_pad(x, T):  # sequence dim is -2 for KV, -1 for the mask
             d = -2 if x.dim() == 4 else -1
@@ -116,7 +116,7 @@ class LLMEngine:
         return kv, torch.cat([left_pad(m_a, T), left_pad(m_b, T)])
 
     def add_token(self, s, tid):
-        """Record a token; when streaming, send any newly complete text."""
+        """Record a token and stream any new text."""
         s.generated.append(tid)
         if self.stream:
             text = self.tok.decode(s.generated, skip_special_tokens=s.skip_special)
@@ -127,7 +127,7 @@ class LLMEngine:
         return len(s.generated) >= s.max_tokens or (not s.ignore_eos and s.generated[-1] == self.eos)
 
     def finish(self, s):
-        """Send any text left, then the end-of-answer marker."""
+        """Send the remaining text and end the answer."""
         text = self.tok.decode(s.generated, skip_special_tokens=s.skip_special)
         if len(text) > len(s.sent_text):
             s.emit(text[len(s.sent_text):])
@@ -135,7 +135,7 @@ class LLMEngine:
 
     @torch.inference_mode()
     def run(self):
-        """Admit new requests, drop finished ones, decode one token for all; repeat."""
+        """Admit, drop finished, decode one token; repeat."""
         running, kv, mask, last = [], None, None, None
         while True:
             new = self.wm.admit(running)
@@ -149,7 +149,7 @@ class LLMEngine:
                 else:
                     kv, mask, last = nkv, nmask, nlast
                 running += new
-            # drop finished sequences (continuous batching frees the slot now)
+                self.stats["joins"] += len(new)
             keep = [i for i, s in enumerate(running) if not self.is_done(s)]
             for i, s in enumerate(running):
                 if i not in keep:
@@ -164,10 +164,12 @@ class LLMEngine:
                 cut = int((mask.sum(0) == 0).sum())  # all-padding columns on the left
                 if cut and (mask[:, :cut] == 0).all():
                     kv = [(k[:, :, cut:], v[:, :, cut:]) for k, v in kv]; mask = mask[:, cut:]
-            # one decode step for the whole batch
-            # decode one token for every running sequence
             pos = mask.sum(-1, keepdim=True)
             mask = torch.cat([mask, mask.new_ones((len(running), 1))], -1)
+            st = self.stats  # KV slots held (with padding) vs real tokens
+            st["steps"] += 1; st["alloc_tok_sum"] += mask.numel()
+            st["used_tok_sum"] += sum(len(s.prompt_ids) + len(s.generated) for s in running)
+            st["peak_running"] = max(st["peak_running"], len(running))
             out = self.model(input_ids=last[:, None], attention_mask=mask, position_ids=pos,
                              past_key_values=DynamicCache(kv), use_cache=True)
             kv = [(l.keys, l.values) for l in out.past_key_values.layers]
@@ -177,14 +179,18 @@ class LLMEngine:
 
 
 def build_app(stage, max_batch):
-    """Build the API for one stage and start the engine thread."""
     # stage -> (max batch, admit every step, batch wait s, stream)
     cfg = {1: (1, False, 0, False), 2: (max_batch, False, 0.05, False),
-           3: (max_batch, False, 0.05, True), 4: (max_batch, True, 0, True)}[stage]
+           3: (max_batch, False, 0.05, True), 4: (max_batch, True, 0, True),
+           5: (max_batch, True, 0, True)}[stage]
     mb, every, wait, stream = cfg
     mm = ModelManager(MODEL)
     wm = WorkloadManager(mb, every, wait)
-    engine = LLMEngine(mm, wm, stream)
+    if stage == 5:
+        from paged import PagedEngine
+        engine = PagedEngine(mm, wm, stream)
+    else:
+        engine = LLMEngine(mm, wm, stream)
     threading.Thread(target=engine.run, daemon=True).start()
     app = FastAPI()
 
@@ -214,12 +220,24 @@ def build_app(stage, max_batch):
     def health():
         return {"stage": stage, "max_batch": mb}
 
+    @app.get("/stats")
+    def stats():
+        """Peak GPU memory and KV usage."""
+        return {"peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30,
+                "peak_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+                **getattr(engine, "stats", {})}
+
+    @app.post("/reset_stats")
+    def reset_stats():
+        torch.cuda.reset_peak_memory_stats()
+        return {}
+
     return app
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", type=int, choices=[1, 2, 3, 4], required=True)
+    ap.add_argument("--stage", type=int, choices=[1, 2, 3, 4, 5], required=True)
     ap.add_argument("--max-batch", type=int, default=32)
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()

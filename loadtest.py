@@ -1,4 +1,4 @@
-"""One load test for every stage and for vLLM (OpenAI /v1/completions, streaming).
+"""Load test for any OpenAI-style /v1/completions server.
 
   burst : N users send one request at the same moment (E1, E2, E4)
   mixed : 7 long requests start, 1 short request arrives 1 s later (E3)
@@ -21,7 +21,7 @@ PROMPTS = [
 
 
 async def send_request(client, url, model, prompt, max_tokens, t0):
-    """Stream one completion; return its start, time to first token and latency."""
+    """Stream one completion; return its timings."""
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens,
             "stream": True, "ignore_eos": True, "temperature": 0}
     start, first = time.perf_counter(), None
@@ -55,6 +55,27 @@ async def run_burst(client, url, model, n, max_tokens):
             "requests": rs}
 
 
+VARIED = [64, 1024, 128, 512, 32, 256, 768, 96]  # answer lengths, cycled
+
+
+async def run_varied(client, url, model, n, gap):
+    """N users with very different answer lengths, arriving `gap` s apart."""
+    t0 = time.perf_counter()
+    async def one(i):
+        await asyncio.sleep(i * gap)
+        try:
+            return await send_request(client, url, model, PROMPTS[i % len(PROMPTS)], VARIED[i % len(VARIED)], t0)
+        except Exception as e:
+            return {"error": repr(e)[:200], "start": i * gap}
+    rs = await asyncio.gather(*[one(i) for i in range(n)])
+    ok = [r for r in rs if "error" not in r]
+    wall = time.perf_counter() - t0
+    lat = [r["latency"] for r in ok] or [0]
+    return {"users": n, "ok": len(ok), "failed": n - len(ok), "wall_s": wall,
+            "throughput_tok_s": sum(r["tokens"] for r in ok) / wall,
+            "latency_p50": percentile(lat, .5), "latency_max": max(lat), "requests": rs}
+
+
 async def run_mixed(client, url, model, long_tokens, short_tokens, delay):
     """7 long requests, then one short request after `delay` seconds."""
     t0 = time.perf_counter()
@@ -80,6 +101,23 @@ async def main(a):
                       f"TTFT p50 {r['ttft_p50']:6.2f}s  latency p50 {r['latency_p50']:6.2f}s "
                       f"max {r['latency_max']:6.2f}s", flush=True)
                 res.append(r)
+        elif a.scenario == "varied":
+            res = []
+            for n in a.users:
+                async with httpx.AsyncClient() as c:
+                    await c.post(a.url.rstrip("/") + "/reset_stats")
+                r = await run_varied(client, url, a.model, n, a.gap)
+                async with httpx.AsyncClient() as c:
+                    try:
+                        r["server"] = (await c.get(a.url.rstrip("/") + "/stats")).json()
+                    except Exception:
+                        r["server"] = None
+                print(f"{a.tag:>8} varied users={n:>3}  ok {r['ok']:>3} failed {r['failed']:>3}  "
+                      f"{r['throughput_tok_s']:7.1f} tok/s  latency p50 {r['latency_p50']:6.2f}s "
+                      f"max {r['latency_max']:6.2f}s  server {r['server']}", flush=True)
+                res.append(r)
+                if r["failed"]:
+                    break
         else:
             res = await run_mixed(client, url, a.model, a.long_tokens, a.short_tokens, a.delay)
             s = res["short"]
@@ -95,10 +133,11 @@ if __name__ == "__main__":
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="Qwen/Qwen3-1.7B")
     ap.add_argument("--tag", required=True)
-    ap.add_argument("--scenario", choices=["burst", "mixed"], default="burst")
+    ap.add_argument("--scenario", choices=["burst", "mixed", "varied"], default="burst")
     ap.add_argument("--users", type=lambda s: [int(x) for x in s.split(",")], default=[1, 4, 16, 32])
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--long-tokens", type=int, default=512)
     ap.add_argument("--short-tokens", type=int, default=16)
     ap.add_argument("--delay", type=float, default=1.0)
+    ap.add_argument("--gap", type=float, default=0.05, help="varied: seconds between arrivals")
     asyncio.run(main(ap.parse_args()))

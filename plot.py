@@ -5,9 +5,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
-TAGS = ["stage1", "stage2", "stage3", "stage4", "vllm"]
+TAGS = ["stage1", "stage2", "stage3", "stage4", "stage5", "vllm"]
 NAME = {"stage1": "1 sequential", "stage2": "2 static batch", "stage3": "3 + streaming",
-        "stage4": "4 continuous batch", "vllm": "vLLM"}
+        "stage4": "4 continuous batch", "stage5": "5 + paged KV", "vllm": "vLLM"}
 def load_result(tag, scenario):
     path = f"results/{tag}_{scenario}.json"
     return json.load(open(path)) if os.path.exists(path) else None
